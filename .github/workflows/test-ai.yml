@@ -48,18 +48,14 @@ jobs:
 
             if (url.pathname !== "/ask") {
               res.writeHead(404);
-              return res.end(JSON.stringify({
-                error: "Not found"
-              }));
+              return res.end(JSON.stringify({error: "Not found"}));
             }
 
             const prompt = url.searchParams.get("ask");
 
             if (!prompt) {
               res.writeHead(400);
-              return res.end(JSON.stringify({
-                error: "Missing ask parameter"
-              }));
+              return res.end(JSON.stringify({error: "Missing ask parameter"}));
             }
 
             try {
@@ -67,12 +63,10 @@ jobs:
                 "http://127.0.0.1:11434/api/generate",
                 {
                   method: "POST",
-                  headers: {
-                    "Content-Type": "application/json"
-                  },
+                  headers: {"Content-Type": "application/json"},
                   body: JSON.stringify({
                     model: "qwen2.5:0.5b",
-                    prompt: prompt,
+                    prompt,
                     stream: false
                   })
                 }
@@ -86,11 +80,8 @@ jobs:
 
             } catch (error) {
               res.writeHead(500);
-              res.end(JSON.stringify({
-                error: error.message
-              }));
+              res.end(JSON.stringify({error: error.message}));
             }
-
           }).listen(3000, "0.0.0.0");
           EOF
 
@@ -98,7 +89,7 @@ jobs:
 
           sleep 2
 
-          curl -fsS http://127.0.0.1:3000/ask?ask=hello
+          curl -fsS "http://127.0.0.1:3000/ask?ask=Hello"
 
       - name: Install Cloudflare Tunnel
         run: |
@@ -108,14 +99,16 @@ jobs:
 
           sudo dpkg -i /tmp/cloudflared.deb
 
-      - name: Start Cloudflare Tunnel
+      - name: Start Tunnel and Print URL
         run: |
           nohup cloudflared tunnel \
             --no-autoupdate \
             --url http://127.0.0.1:3000 \
             >/tmp/cloudflared.log 2>&1 &
 
-          for i in {1..60}; do
+          URL=""
+
+          for i in {1..90}; do
             URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1)
 
             if [ -n "$URL" ]; then
@@ -126,19 +119,32 @@ jobs:
           done
 
           if [ -z "$URL" ]; then
+            echo "Tunnel failed to start!"
             cat /tmp/cloudflared.log
             exit 1
           fi
 
-          echo "## AI Server Online" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Public URL: $URL" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "API: $URL/ask?ask=Hello" >> "$GITHUB_STEP_SUMMARY"
+          echo ""
+          echo "======================================"
+          echo "       YOUR AI SERVER IS ONLINE"
+          echo "======================================"
+          echo ""
+          echo "PUBLIC URL:"
+          echo "$URL"
+          echo ""
+          echo "ASK API:"
+          echo "$URL/ask?ask=Hello"
+          echo ""
+          echo "======================================"
+          echo ""
 
-          echo "AI server is running!"
+          echo "## AI SERVER ONLINE" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Public URL:** $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Ask API:** $URL/ask?ask=Hello" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep AI Online
         run: |
-          echo "AI server running for 30 minutes."
+          echo "AI server running for 30 minutes..."
           sleep 1800
