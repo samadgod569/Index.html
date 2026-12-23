@@ -1,0 +1,144 @@
+
+name: Temporary AI Server
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ai:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Install Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama
+        run: |
+          nohup ollama serve >/tmp/ollama.log 2>&1 &
+
+          for i in {1..60}; do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+
+      - name: Download AI model
+        run: |
+          ollama pull qwen2.5:0.5b
+
+      - name: Create AI REST API
+        run: |
+          cat > /tmp/proxy.js <<'EOF'
+          const http = require("http");
+          const { URL } = require("url");
+
+          http.createServer(async (req, res) => {
+            const url = new URL(req.url, "http://localhost");
+
+            res.setHeader("Content-Type", "application/json");
+            res.setHeader("Access-Control-Allow-Origin", "*");
+
+            if (url.pathname !== "/ask") {
+              res.writeHead(404);
+              return res.end(JSON.stringify({
+                error: "Not found"
+              }));
+            }
+
+            const prompt = url.searchParams.get("ask");
+
+            if (!prompt) {
+              res.writeHead(400);
+              return res.end(JSON.stringify({
+                error: "Missing ask parameter"
+              }));
+            }
+
+            try {
+              const response = await fetch(
+                "http://127.0.0.1:11434/api/generate",
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json"
+                  },
+                  body: JSON.stringify({
+                    model: "qwen2.5:0.5b",
+                    prompt: prompt,
+                    stream: false
+                  })
+                }
+              );
+
+              const data = await response.json();
+
+              res.end(JSON.stringify({
+                response: data.response
+              }));
+
+            } catch (error) {
+              res.writeHead(500);
+              res.end(JSON.stringify({
+                error: error.message
+              }));
+            }
+
+          }).listen(3000, "0.0.0.0");
+          EOF
+
+          nohup node /tmp/proxy.js >/tmp/proxy.log 2>&1 &
+
+          sleep 2
+
+          curl -fsS http://127.0.0.1:3000/ask?ask=hello
+
+      - name: Install Cloudflare Tunnel
+        run: |
+          curl -fsSL \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
+            -o /tmp/cloudflared.deb
+
+          sudo dpkg -i /tmp/cloudflared.deb
+
+      - name: Start Cloudflare Tunnel
+        run: |
+          nohup cloudflared tunnel \
+            --no-autoupdate \
+            --url http://127.0.0.1:3000 \
+            >/tmp/cloudflared.log 2>&1 &
+
+          for i in {1..60}; do
+            URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1)
+
+            if [ -n "$URL" ]; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
+
+          echo "## AI Server Online" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Public URL: $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "API: $URL/ask?ask=Hello" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "AI server is running!"
+
+      - name: Keep AI Online
+        run: |
+          echo "AI server running for 30 minutes."
+          sleep 1800
