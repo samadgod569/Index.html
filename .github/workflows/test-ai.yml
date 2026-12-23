@@ -17,19 +17,32 @@ jobs:
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
 
-      - name: Start Ollama
+      - name: Start or Detect Ollama
         run: |
-          nohup ollama serve >/tmp/ollama.log 2>&1 &
-          echo $! >/tmp/ollama.pid
+          if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            echo "Ollama is already running."
+          else
+            echo "Starting Ollama..."
+            nohup ollama serve >/tmp/ollama.log 2>&1 &
+          fi
+
+          READY=0
 
           for i in {1..60}; do
-            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              READY=1
               break
             fi
             sleep 2
           done
 
-          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+          if [ "$READY" -ne 1 ]; then
+            echo "Ollama failed to start!"
+            cat /tmp/ollama.log || true
+            exit 1
+          fi
+
+          echo "Ollama is ready."
 
       - name: Download AI Model
         run: |
@@ -54,6 +67,13 @@ jobs:
               return res.end();
             }
 
+            if (url.pathname === "/health") {
+              return res.end(JSON.stringify({
+                status: "online",
+                model: "qwen2.5:0.5b"
+              }));
+            }
+
             if (url.pathname !== "/ask") {
               res.writeHead(404);
               return res.end(JSON.stringify({ error: "Not found" }));
@@ -61,7 +81,9 @@ jobs:
 
             if (req.method !== "GET") {
               res.writeHead(405);
-              return res.end(JSON.stringify({ error: "Method not allowed" }));
+              return res.end(JSON.stringify({
+                error: "Method not allowed"
+              }));
             }
 
             const prompt = url.searchParams.get("ask");
@@ -118,14 +140,26 @@ jobs:
           nohup node /tmp/proxy.js >/tmp/proxy.log 2>&1 &
           echo $! >/tmp/proxy.pid
 
+          READY=0
+
           for i in {1..30}; do
-            if curl -fsS http://127.0.0.1:3000/ask?ask=Hello >/dev/null; then
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
+              READY=1
               break
             fi
-            sleep 2
+            sleep 1
           done
 
-          curl -fsS http://127.0.0.1:3000/ask?ask=Hello
+          if [ "$READY" -ne 1 ]; then
+            echo "API failed to start!"
+            cat /tmp/proxy.log
+            exit 1
+          fi
+
+          echo "Testing AI response..."
+          curl -fsS --get \
+            --data-urlencode "ask=Hello" \
+            http://127.0.0.1:3000/ask
 
       - name: Install Cloudflare Tunnel
         run: |
@@ -158,7 +192,7 @@ jobs:
             fi
 
             if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "Cloudflare Tunnel process stopped!"
+              echo "Cloudflare Tunnel stopped!"
               cat /tmp/cloudflared.log
               exit 1
             fi
@@ -183,26 +217,31 @@ jobs:
           echo "ASK API:"
           echo "$URL/ask?ask=Hello"
           echo ""
+          echo "HEALTH:"
+          echo "$URL/health"
+          echo ""
           echo "======================================"
 
           echo "## AI SERVER ONLINE" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Public URL:** $URL" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Ask API:** $URL/ask?ask=Hello" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Health:** $URL/health" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep AI Server Alive
         run: |
           echo "AI server running for 30 minutes..."
 
           for i in {1..180}; do
-            if ! kill -0 "$(cat /tmp/ollama.pid)" 2>/dev/null; then
-              echo "Ollama stopped!"
-              cat /tmp/ollama.log
+
+            if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              echo "Ollama is not responding!"
+              cat /tmp/ollama.log || true
               exit 1
             fi
 
-            if ! kill -0 "$(cat /tmp/proxy.pid)" 2>/dev/null; then
+            if ! curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
               echo "AI API stopped!"
               cat /tmp/proxy.log
               exit 1
