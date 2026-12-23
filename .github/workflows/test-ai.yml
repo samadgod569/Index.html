@@ -20,6 +20,7 @@ jobs:
       - name: Start Ollama
         run: |
           nohup ollama serve >/tmp/ollama.log 2>&1 &
+          echo $! >/tmp/ollama.pid
 
           for i in {1..60}; do
             if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
@@ -30,7 +31,7 @@ jobs:
 
           curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
 
-      - name: Download AI model
+      - name: Download AI Model
         run: |
           ollama pull qwen2.5:0.5b
 
@@ -40,22 +41,36 @@ jobs:
           const http = require("http");
           const { URL } = require("url");
 
-          http.createServer(async (req, res) => {
+          const server = http.createServer(async (req, res) => {
             const url = new URL(req.url, "http://localhost");
 
             res.setHeader("Content-Type", "application/json");
             res.setHeader("Access-Control-Allow-Origin", "*");
+            res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+            res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+            if (req.method === "OPTIONS") {
+              res.writeHead(204);
+              return res.end();
+            }
 
             if (url.pathname !== "/ask") {
               res.writeHead(404);
-              return res.end(JSON.stringify({error: "Not found"}));
+              return res.end(JSON.stringify({ error: "Not found" }));
+            }
+
+            if (req.method !== "GET") {
+              res.writeHead(405);
+              return res.end(JSON.stringify({ error: "Method not allowed" }));
             }
 
             const prompt = url.searchParams.get("ask");
 
             if (!prompt) {
               res.writeHead(400);
-              return res.end(JSON.stringify({error: "Missing ask parameter"}));
+              return res.end(JSON.stringify({
+                error: "Missing ask parameter"
+              }));
             }
 
             try {
@@ -63,7 +78,9 @@ jobs:
                 "http://127.0.0.1:11434/api/generate",
                 {
                   method: "POST",
-                  headers: {"Content-Type": "application/json"},
+                  headers: {
+                    "Content-Type": "application/json"
+                  },
                   body: JSON.stringify({
                     model: "qwen2.5:0.5b",
                     prompt,
@@ -74,22 +91,41 @@ jobs:
 
               const data = await response.json();
 
+              if (!response.ok) {
+                res.writeHead(502);
+                return res.end(JSON.stringify({
+                  error: data.error || "AI request failed"
+                }));
+              }
+
               res.end(JSON.stringify({
                 response: data.response
               }));
 
             } catch (error) {
               res.writeHead(500);
-              res.end(JSON.stringify({error: error.message}));
+              res.end(JSON.stringify({
+                error: error.message
+              }));
             }
-          }).listen(3000, "0.0.0.0");
+          });
+
+          server.listen(3000, "0.0.0.0", () => {
+            console.log("AI API running on port 3000");
+          });
           EOF
 
           nohup node /tmp/proxy.js >/tmp/proxy.log 2>&1 &
+          echo $! >/tmp/proxy.pid
 
-          sleep 2
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:3000/ask?ask=Hello >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
 
-          curl -fsS "http://127.0.0.1:3000/ask?ask=Hello"
+          curl -fsS http://127.0.0.1:3000/ask?ask=Hello
 
       - name: Install Cloudflare Tunnel
         run: |
@@ -106,20 +142,32 @@ jobs:
             --url http://127.0.0.1:3000 \
             >/tmp/cloudflared.log 2>&1 &
 
+          echo $! >/tmp/cloudflared.pid
+          TUNNEL_PID=$(cat /tmp/cloudflared.pid)
+
           URL=""
+          CONNECTED=""
 
           for i in {1..90}; do
-            URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1)
+            URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
 
-            if [ -n "$URL" ]; then
+            CONNECTED=$(grep -i "Registered tunnel connection" /tmp/cloudflared.log | head -n 1 || true)
+
+            if [ -n "$URL" ] && [ -n "$CONNECTED" ]; then
               break
+            fi
+
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "Cloudflare Tunnel process stopped!"
+              cat /tmp/cloudflared.log
+              exit 1
             fi
 
             sleep 2
           done
 
-          if [ -z "$URL" ]; then
-            echo "Tunnel failed to start!"
+          if [ -z "$URL" ] || [ -z "$CONNECTED" ]; then
+            echo "Tunnel connection was not established!"
             cat /tmp/cloudflared.log
             exit 1
           fi
@@ -136,7 +184,6 @@ jobs:
           echo "$URL/ask?ask=Hello"
           echo ""
           echo "======================================"
-          echo ""
 
           echo "## AI SERVER ONLINE" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -144,7 +191,30 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Ask API:** $URL/ask?ask=Hello" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Keep AI Online
+      - name: Keep AI Server Alive
         run: |
           echo "AI server running for 30 minutes..."
-          sleep 1800
+
+          for i in {1..180}; do
+            if ! kill -0 "$(cat /tmp/ollama.pid)" 2>/dev/null; then
+              echo "Ollama stopped!"
+              cat /tmp/ollama.log
+              exit 1
+            fi
+
+            if ! kill -0 "$(cat /tmp/proxy.pid)" 2>/dev/null; then
+              echo "AI API stopped!"
+              cat /tmp/proxy.log
+              exit 1
+            fi
+
+            if ! kill -0 "$(cat /tmp/cloudflared.pid)" 2>/dev/null; then
+              echo "Cloudflare Tunnel stopped!"
+              cat /tmp/cloudflared.log
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          echo "30-minute session completed."
