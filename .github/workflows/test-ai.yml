@@ -1,5 +1,5 @@
 
-name: Temporary AI Server
+name: CraftersGPT AI Worker
 
 on:
   workflow_dispatch:
@@ -8,252 +8,142 @@ permissions:
   contents: read
 
 jobs:
-  ai:
+  worker:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 350
 
     steps:
       - name: Install Ollama
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
 
-      - name: Start or Detect Ollama
+      - name: Start Ollama
         run: |
-          if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-            echo "Ollama is already running."
-          else
-            echo "Starting Ollama..."
+          if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
             nohup ollama serve >/tmp/ollama.log 2>&1 &
           fi
 
-          READY=0
-
           for i in {1..60}; do
             if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-              READY=1
               break
             fi
             sleep 2
           done
 
-          if [ "$READY" -ne 1 ]; then
-            echo "Ollama failed to start!"
-            cat /tmp/ollama.log || true
-            exit 1
-          fi
-
-          echo "Ollama is ready."
+          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
 
       - name: Download AI Model
         run: |
           ollama pull qwen2.5:0.5b
 
-      - name: Create AI REST API
+      - name: Setup WebSocket Worker
         run: |
-          cat > /tmp/proxy.js <<'EOF'
-          const http = require("http");
-          const { URL } = require("url");
+          mkdir -p /tmp/ai-worker
+          cd /tmp/ai-worker
 
-          const server = http.createServer(async (req, res) => {
-            const url = new URL(req.url, "http://localhost");
+          npm init -y
+          npm install ws
 
-            res.setHeader("Content-Type", "application/json");
-            res.setHeader("Access-Control-Allow-Origin", "*");
-            res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-            res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+          cat > worker.js <<'EOF'
+          const WebSocket = require("ws");
 
-            if (req.method === "OPTIONS") {
-              res.writeHead(204);
-              return res.end();
-            }
+          const WS_URL = "wss://gen1-litepages.wisp.uno";
+          const WS_TOKEN = "1234";
 
-            if (url.pathname === "/health") {
-              return res.end(JSON.stringify({
-                status: "online",
-                model: "qwen2.5:0.5b"
+          let ws;
+          let reconnectTimer;
+
+          function connect() {
+            console.log("Connecting to VPS...");
+
+            ws = new WebSocket(WS_URL);
+
+            ws.on("open", () => {
+              console.log("WebSocket connected");
+
+              ws.send(JSON.stringify({
+                type: "register",
+                role: "worker",
+                token: WS_TOKEN
               }));
-            }
+            });
 
-            if (url.pathname !== "/ask") {
-              res.writeHead(404);
-              return res.end(JSON.stringify({ error: "Not found" }));
-            }
+            ws.on("message", async (raw) => {
+              let data;
 
-            if (req.method !== "GET") {
-              res.writeHead(405);
-              return res.end(JSON.stringify({
-                error: "Method not allowed"
-              }));
-            }
-
-            const prompt = url.searchParams.get("ask");
-
-            if (!prompt) {
-              res.writeHead(400);
-              return res.end(JSON.stringify({
-                error: "Missing ask parameter"
-              }));
-            }
-
-            try {
-              const response = await fetch(
-                "http://127.0.0.1:11434/api/generate",
-                {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/json"
-                  },
-                  body: JSON.stringify({
-                    model: "qwen2.5:0.5b",
-                    prompt,
-                    stream: false
-                  })
-                }
-              );
-
-              const data = await response.json();
-
-              if (!response.ok) {
-                res.writeHead(502);
-                return res.end(JSON.stringify({
-                  error: data.error || "AI request failed"
-                }));
+              try {
+                data = JSON.parse(raw.toString());
+              } catch {
+                return;
               }
 
-              res.end(JSON.stringify({
-                response: data.response
-              }));
+              if (data.type === "registered") {
+                console.log("AI worker registered");
+              }
 
-            } catch (error) {
-              res.writeHead(500);
-              res.end(JSON.stringify({
-                error: error.message
-              }));
-            }
-          });
+              if (data.type === "generate") {
+                console.log("Prompt received:", data.id);
 
-          server.listen(3000, "0.0.0.0", () => {
-            console.log("AI API running on port 3000");
+                try {
+                  const response = await fetch(
+                    "http://127.0.0.1:11434/api/generate",
+                    {
+                      method: "POST",
+                      headers: {
+                        "Content-Type": "application/json"
+                      },
+                      body: JSON.stringify({
+                        model: "qwen2.5:0.5b",
+                        prompt: data.prompt,
+                        stream: false
+                      })
+                    }
+                  );
+
+                  const result = await response.json();
+
+                  ws.send(JSON.stringify({
+                    type: "result",
+                    id: data.id,
+                    response: result.response || result.error || "No response"
+                  }));
+
+                  console.log("Response sent:", data.id);
+
+                } catch (error) {
+                  ws.send(JSON.stringify({
+                    type: "result",
+                    id: data.id,
+                    response: "AI error: " + error.message
+                  }));
+                }
+              }
+
+              if (data.error) {
+                console.log("Server error:", data.error);
+              }
+            });
+
+            ws.on("close", () => {
+              console.log("Disconnected. Reconnecting in 5 seconds...");
+              reconnectTimer = setTimeout(connect, 5000);
+            });
+
+            ws.on("error", (error) => {
+              console.log("WebSocket error:", error.message);
+            });
+          }
+
+          connect();
+
+          process.on("SIGTERM", () => {
+            clearTimeout(reconnectTimer);
+            if (ws) ws.close();
+            process.exit(0);
           });
           EOF
 
-          nohup node /tmp/proxy.js >/tmp/proxy.log 2>&1 &
-          echo $! >/tmp/proxy.pid
-
-          READY=0
-
-          for i in {1..30}; do
-            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
-              READY=1
-              break
-            fi
-            sleep 1
-          done
-
-          if [ "$READY" -ne 1 ]; then
-            echo "API failed to start!"
-            cat /tmp/proxy.log
-            exit 1
-          fi
-
-          echo "Testing AI response..."
-          curl -fsS --get \
-            --data-urlencode "ask=Hello" \
-            http://127.0.0.1:3000/ask
-
-      - name: Install Cloudflare Tunnel
+      - name: Start AI Worker
         run: |
-          curl -fsSL \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
-            -o /tmp/cloudflared.deb
-
-          sudo dpkg -i /tmp/cloudflared.deb
-
-      - name: Start Tunnel and Print URL
-        run: |
-          nohup cloudflared tunnel \
-            --no-autoupdate \
-            --url http://127.0.0.1:3000 \
-            >/tmp/cloudflared.log 2>&1 &
-
-          echo $! >/tmp/cloudflared.pid
-          TUNNEL_PID=$(cat /tmp/cloudflared.pid)
-
-          URL=""
-          CONNECTED=""
-
-          for i in {1..90}; do
-            URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
-
-            CONNECTED=$(grep -i "Registered tunnel connection" /tmp/cloudflared.log | head -n 1 || true)
-
-            if [ -n "$URL" ] && [ -n "$CONNECTED" ]; then
-              break
-            fi
-
-            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "Cloudflare Tunnel stopped!"
-              cat /tmp/cloudflared.log
-              exit 1
-            fi
-
-            sleep 2
-          done
-
-          if [ -z "$URL" ] || [ -z "$CONNECTED" ]; then
-            echo "Tunnel connection was not established!"
-            cat /tmp/cloudflared.log
-            exit 1
-          fi
-
-          echo ""
-          echo "======================================"
-          echo "       YOUR AI SERVER IS ONLINE"
-          echo "======================================"
-          echo ""
-          echo "PUBLIC URL:"
-          echo "$URL"
-          echo ""
-          echo "ASK API:"
-          echo "$URL/ask?ask=Hello"
-          echo ""
-          echo "HEALTH:"
-          echo "$URL/health"
-          echo ""
-          echo "======================================"
-
-          echo "## AI SERVER ONLINE" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Public URL:** $URL" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Ask API:** $URL/ask?ask=Hello" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Health:** $URL/health" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Keep AI Server Alive
-        run: |
-          echo "AI server running for 30 minutes..."
-
-          for i in {1..180}; do
-
-            if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-              echo "Ollama is not responding!"
-              cat /tmp/ollama.log || true
-              exit 1
-            fi
-
-            if ! curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
-              echo "AI API stopped!"
-              cat /tmp/proxy.log
-              exit 1
-            fi
-
-            if ! kill -0 "$(cat /tmp/cloudflared.pid)" 2>/dev/null; then
-              echo "Cloudflare Tunnel stopped!"
-              cat /tmp/cloudflared.log
-              exit 1
-            fi
-
-            sleep 10
-          done
-
-          echo "30-minute session completed."
+          cd /tmp/ai-worker
+          node worker.js
