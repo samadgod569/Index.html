@@ -1,149 +1,75 @@
 
-name: CraftersGPT AI Worker
+name: Download and Save Qwen Coder 7B
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  worker:
+  save-model:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 120
 
     steps:
       - name: Install Ollama
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
 
-      - name: Start Ollama
-        run: |
-          if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-            nohup ollama serve >/tmp/ollama.log 2>&1 &
-          fi
-
-          for i in {1..60}; do
-            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
               break
             fi
             sleep 2
           done
 
-          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+          curl -fsS http://127.0.0.1:11434/api/tags
 
-      - name: Download AI Model
+      - name: Download model
         run: |
-          ollama pull qwen2.5:0.5b
+          ollama pull qwen2.5-coder:7b
 
-      - name: Setup WebSocket Worker
+      - name: Extract GGUF model
         run: |
-          mkdir -p /tmp/ai-worker
-          cd /tmp/ai-worker
+          ollama show --modelfile qwen2.5-coder:7b > Modelfile
 
-          npm init -y
-          npm install ws
+          MODEL_PATH=$(awk '$1=="FROM" {print $2; exit}' Modelfile)
 
-          cat > worker.js <<'EOF'
-          const WebSocket = require("ws");
+          if [ ! -f "$MODEL_PATH" ]; then
+            echo "Model file not found: $MODEL_PATH"
+            exit 1
+          fi
 
-          const WS_URL = "wss://gen1-litepages.wisp.uno";
-          const WS_TOKEN = "1234";
+          cp "$MODEL_PATH" qwen2.5-coder-7b.gguf
 
-          let ws;
-          let reconnectTimer;
+          ls -lh qwen2.5-coder-7b.gguf
 
-          function connect() {
-            console.log("Connecting to VPS...");
-
-            ws = new WebSocket(WS_URL);
-
-            ws.on("open", () => {
-              console.log("WebSocket connected");
-
-              ws.send(JSON.stringify({
-                type: "register",
-                role: "worker",
-                token: WS_TOKEN
-              }));
-            });
-
-            ws.on("message", async (raw) => {
-              let data;
-
-              try {
-                data = JSON.parse(raw.toString());
-              } catch {
-                return;
-              }
-
-              if (data.type === "registered") {
-                console.log("AI worker registered");
-              }
-
-              if (data.type === "generate") {
-                console.log("Prompt received:", data.id);
-
-                try {
-                  const response = await fetch(
-                    "http://127.0.0.1:11434/api/generate",
-                    {
-                      method: "POST",
-                      headers: {
-                        "Content-Type": "application/json"
-                      },
-                      body: JSON.stringify({
-                        model: "qwen2.5:0.5b",
-                        prompt: data.prompt,
-                        stream: false
-                      })
-                    }
-                  );
-
-                  const result = await response.json();
-
-                  ws.send(JSON.stringify({
-                    type: "result",
-                    id: data.id,
-                    response: result.response || result.error || "No response"
-                  }));
-
-                  console.log("Response sent:", data.id);
-
-                } catch (error) {
-                  ws.send(JSON.stringify({
-                    type: "result",
-                    id: data.id,
-                    response: "AI error: " + error.message
-                  }));
-                }
-              }
-
-              if (data.error) {
-                console.log("Server error:", data.error);
-              }
-            });
-
-            ws.on("close", () => {
-              console.log("Disconnected. Reconnecting in 5 seconds...");
-              reconnectTimer = setTimeout(connect, 5000);
-            });
-
-            ws.on("error", (error) => {
-              console.log("WebSocket error:", error.message);
-            });
-          }
-
-          connect();
-
-          process.on("SIGTERM", () => {
-            clearTimeout(reconnectTimer);
-            if (ws) ws.close();
-            process.exit(0);
-          });
-          EOF
-
-      - name: Start AI Worker
+      - name: Split model into GitHub-compatible parts
         run: |
-          cd /tmp/ai-worker
-          node worker.js
+          split -b 1900M -d -a 2 \
+            qwen2.5-coder-7b.gguf \
+            qwen2.5-coder-7b.gguf.part-
+
+          ls -lh qwen2.5-coder-7b.gguf.part-*
+
+      - name: Upload model to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="qwen-coder-7b-v1"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              qwen2.5-coder-7b.gguf.part-* \
+              --clobber
+          else
+            gh release create "$TAG" \
+              qwen2.5-coder-7b.gguf.part-* \
+              --title "Qwen2.5 Coder 7B Model" \
+              --notes "Portable Qwen2.5 Coder 7B GGUF model, split into downloadable parts."
+          fi
+
+      - name: Show release
+        run: |
+          gh release view qwen-coder-7b-v1
